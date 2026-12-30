@@ -1,0 +1,169 @@
+# Combined n8n 3.x + WAHA (GOWS) image for a single Altare Docker app.
+#
+# Route A (recommended for v3): WAHA image (Debian bookworm / glibc, Node 24)
+# stays intact as the base. The n8n application tree is copied from the
+# official n8nio/n8n image (Alpine/musl, Node 26), a stock Node 26 for
+# bookworm is added side-by-side at /opt/node26, and the few native modules
+# that are musl-only in the official image are rebuilt for glibc in a
+# bookworm builder stage, mirroring n8n's own native-builder stage
+# (docker/images/n8n/Dockerfile in n8n-io/n8n):
+#   - sqlite3 (patched source from the copied tree)  -> node-gyp rebuild
+#   - isolated-vm (source from the copied tree)      -> node-gyp rebuild
+#   - @confluentinc/kafka-javascript                 -> node-gyp rebuild
+#     against bookworm librdkafka (BUILD_LIBRDKAFKA=0)
+#   - @napi-rs/canvas + @napi-rs/image               -> add the
+#     linux-x64-gnu variant packages (official image ships musl only)
+# Everything else native in the tree already ships glibc variants
+# (@sentry/*, oracledb, snowflake-sdk) or is statically linked
+# (agent-browser). WAHA keeps running on its own Node 24; only n8n uses
+# Node 26 (n8n 3.x engines: node>=26). start-combined.sh detects
+# /opt/node26 and launches n8n with it.
+#
+# Why not copy from n8nio/n8n:<ver>-debian? That official glibc variant is
+# Debian trixie: its Node binary needs GLIBC_2.39 and its sqlite3 /
+# librdkafka need GLIBC_2.38, while WAHA's bookworm has glibc 2.36.
+# Rebuilding the natives on bookworm avoids the version clash.
+#
+# The 2.50.21 npm variant remains in ./Dockerfile as a fallback.
+
+ARG WAHA_IMAGE=devlikeapro/waha:gows-2026.10.1
+ARG N8N_IMAGE=n8nio/n8n:3.7.6
+ARG NODE26_IMAGE=node:26.15.1-bookworm-slim
+# Must match the @napi-rs versions inside the copied n8n tree.
+# Check with: ls /usr/local/lib/node_modules/n8n/node_modules/.pnpm | grep napi
+ARG NAPI_CANVAS_VERSION=1.0.11
+ARG NAPI_IMAGE_VERSION=1.15.0
+
+# ---------- n8n application tree source ----------
+FROM ${N8N_IMAGE} AS n8n-src
+
+# ---------- builder: rebuild musl-only natives for bookworm/glibc ----------
+FROM ${NODE26_IMAGE} AS native-builder
+ARG NAPI_CANVAS_VERSION
+ARG NAPI_IMAGE_VERSION
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      python3 make g++ ca-certificates librdkafka-dev \
+ && rm -rf /var/lib/apt/lists/*
+ENV NODE_GYP=/usr/local/lib/node_modules/npm/node_modules/node-gyp/bin/node-gyp.js
+
+# isolated-vm: compile the exact source shipped in the n8n tree.
+COPY --from=n8n-src --exclude=node_modules --exclude=build --exclude=prebuilds \
+  /usr/local/lib/node_modules/n8n/node_modules/.pnpm/isolated-vm@*/node_modules/isolated-vm \
+  /build/isolated-vm
+WORKDIR /build/isolated-vm
+RUN node "$NODE_GYP" rebuild --release -j max
+
+# sqlite3: compile the patched source shipped in the n8n tree
+# (needs node-addon-api headers and tar, like the official build).
+COPY --from=n8n-src \
+  /usr/local/lib/node_modules/n8n/node_modules/.pnpm/sqlite3@*/node_modules/node-addon-api \
+  /build/node_modules/node-addon-api
+COPY --from=n8n-src \
+  /usr/local/lib/node_modules/n8n/node_modules/.pnpm/sqlite3@*/node_modules/tar \
+  /build/node_modules/tar
+COPY --from=n8n-src --exclude=node_modules --exclude=build \
+  /usr/local/lib/node_modules/n8n/node_modules/.pnpm/sqlite3@*/node_modules/sqlite3 \
+  /build/node_modules/sqlite3
+WORKDIR /build/node_modules/sqlite3
+RUN node "$NODE_GYP" rebuild --release
+
+# kafka-javascript: no usable prebuild; compile against bookworm librdkafka.
+COPY --from=n8n-src \
+  /usr/local/lib/node_modules/n8n/node_modules/.pnpm/@confluentinc+kafka-javascript@*/node_modules/nan \
+  /build/node_modules/nan
+COPY --from=n8n-src --exclude=node_modules --exclude=build \
+  /usr/local/lib/node_modules/n8n/node_modules/.pnpm/@confluentinc+kafka-javascript@*/node_modules/@confluentinc/kafka-javascript \
+  /build/node_modules/@confluentinc/kafka-javascript
+WORKDIR /build/node_modules/@confluentinc/kafka-javascript
+RUN BUILD_LIBRDKAFKA=0 node "$NODE_GYP" rebuild --release
+
+# @napi-rs gnu variants (prebuilt, N-API).
+WORKDIR /build/napi
+RUN npm init -y >/dev/null \
+ && npm install --ignore-scripts --no-audit --no-fund \
+      "@napi-rs/canvas-linux-x64-gnu@${NAPI_CANVAS_VERSION}" \
+      "@napi-rs/image-linux-x64-gnu@${NAPI_IMAGE_VERSION}"
+
+# ---------- final: WAHA GOWS image + n8n 3.x + Node 26 ----------
+FROM ${WAHA_IMAGE}
+ARG NODE26_IMAGE
+
+# Runtime libs n8n's official base provides but WAHA's does not:
+# graphicsmagick (gm) for image nodes, librdkafka1 for the Kafka node.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends graphicsmagick librdkafka1 \
+ && rm -rf /var/lib/apt/lists/*
+
+# Stock Node 26 (bookworm build) side-by-side; WAHA keeps its Node 24.
+COPY --from=native-builder /usr/local /opt/node26
+
+# The n8n application tree from the official image.
+COPY --from=n8n-src /usr/local/lib/node_modules/n8n /usr/local/lib/node_modules/n8n
+
+# Swap in the glibc natives. Do NOT use COPY --link here: the destinations
+# traverse pnpm symlinks (same warning as the official Dockerfile).
+COPY --from=native-builder /build/node_modules/sqlite3/build/Release/node_sqlite3.node \
+  /usr/local/lib/node_modules/n8n/node_modules/sqlite3/build/Release/node_sqlite3.node
+COPY --from=native-builder /build/isolated-vm/build/Release/isolated_vm.node \
+  /usr/local/lib/node_modules/n8n/node_modules/isolated-vm/build/Release/isolated_vm.node
+COPY --from=native-builder /build/napi/node_modules/@napi-rs/canvas-linux-x64-gnu \
+  /usr/local/lib/node_modules/n8n/node_modules/@napi-rs/canvas-linux-x64-gnu
+COPY --from=native-builder /build/napi/node_modules/@napi-rs/image-linux-x64-gnu \
+  /usr/local/lib/node_modules/n8n/node_modules/@napi-rs/image-linux-x64-gnu
+COPY --from=native-builder \
+  /build/node_modules/@confluentinc/kafka-javascript/build/Release/confluent-kafka-javascript.node \
+  /tmp/confluent-kafka-javascript.node
+RUN set -e; \
+    N8N=/usr/local/lib/node_modules/n8n; \
+    kafka=$(echo "$N8N"/node_modules/.pnpm/@confluentinc+kafka-javascript@*/node_modules/@confluentinc/kafka-javascript); \
+    install -D /tmp/confluent-kafka-javascript.node \
+      "$kafka/build/Release/confluent-kafka-javascript.node"; \
+    rm -f /tmp/confluent-kafka-javascript.node; \
+    rm -rf "$N8N"/node_modules/@napi-rs/*-musl "$N8N"/node_modules/@napi-rs/*-arm64-*; \
+    ln -sf "$N8N/bin/n8n" /usr/local/bin/n8n; \
+    mkdir -p /data/n8n-home /data/waha/sessions /data/waha/media; \
+    chown -R node:node /data
+
+# Build-time smoke check: every swapped native must load under Node 26.
+# A failure here fails the GitHub Actions build instead of the deployment.
+RUN /opt/node26/bin/node -e " \
+  const base='/usr/local/lib/node_modules/n8n/node_modules/'; \
+  const sqlite=require(base+'sqlite3'); \
+  const ivm=require(base+'isolated-vm'); \
+  const iso=new ivm.Isolate({memoryLimit:32}); \
+  if (iso.createContextSync().evalSync('6*7')!==42) throw new Error('isolated-vm eval'); \
+  require(base+'@napi-rs/canvas-linux-x64-gnu'); \
+  require(base+'@napi-rs/image-linux-x64-gnu'); \
+  console.log('native smoke ok, sqlite', sqlite.VERSION); \
+" && kafka=$(echo /usr/local/lib/node_modules/n8n/node_modules/.pnpm/@confluentinc+kafka-javascript@*/node_modules/@confluentinc/kafka-javascript) \
+ && /opt/node26/bin/node -e "require(process.argv[1]); console.log('kafka native ok')" "$kafka" \
+ && /opt/node26/bin/node /usr/local/lib/node_modules/n8n/bin/n8n --version
+
+COPY start-combined.sh /usr/local/bin/start-combined.sh
+RUN chmod +x /usr/local/bin/start-combined.sh
+
+# Non-secret defaults. Secrets (WAHA_API_KEY, WAHA_DASHBOARD_PASSWORD,
+# WHATSAPP_SWAGGER_PASSWORD, optionally N8N_ENCRYPTION_KEY) are supplied by
+# the user in the Altare console and must never be baked into the image.
+ENV NODE_ENV=production \
+    N8N_PORT=5678 \
+    N8N_USER_FOLDER=/data/n8n-home \
+    N8N_RELEASE_TYPE=stable \
+    MAGICK_CODER_STABILITY=PRIMARY \
+    WHATSAPP_DEFAULT_ENGINE=GOWS \
+    WHATSAPP_API_PORT=3000 \
+    WAHA_GOWS_PATH=/app/gows \
+    WAHA_GOWS_SOCKET=/tmp/gows.sock \
+    WAHA_LOCAL_STORE_BASE_DIR=/data/waha/sessions \
+    WHATSAPP_FILES_FOLDER=/data/waha/media
+
+EXPOSE 5678 3000
+VOLUME ["/data"]
+
+# WAHA image already ships tini at /usr/bin/tini.
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/start-combined.sh"]
+
+HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
+  CMD curl -fsS http://127.0.0.1:5678/healthz >/dev/null \
+   && curl -fsS http://127.0.0.1:3000/ping >/dev/null || exit 1
