@@ -46,7 +46,7 @@ jobs:
           platforms: linux/amd64
           push: true
           tags: |
-            ghcr.io/${{ github.repository_owner }}/lumen-n8n-waha:latest
-            ghcr.io/${{ github.repository_owner }}/lumen-n8n-waha:${{ github.sha }}
+            ghcr.io/autoaihub-start/lumen-n8n-waha:latest
+            ghcr.io/autoaihub-start/lumen-n8n-waha:${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
