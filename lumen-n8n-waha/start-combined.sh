@@ -61,12 +61,16 @@ export UV_THREADPOOL_SIZE="${UV_THREADPOOL_SIZE:-4}"
 # IMPORTANT: WAHA resolves its port from PORT first, then WHATSAPP_API_PORT.
 # Altare may inject PORT for the app's main port (5678), which would collide
 # with n8n. Pin PORT=3000 for the WAHA process only.
-log "starting WAHA (GOWS) on port 3000"
+# Altare forwards extra-allocation traffic to the allocated port number
+# itself (no internal mapping), so WAHA must listen on that port.
+# Set WAHA_PORT in the Altare console to the extra allocation number.
+WAHA_PORT="${WAHA_PORT:-3000}"
+log "starting WAHA (GOWS) on port $WAHA_PORT"
 (
   cd /app || exit 1
   exec env \
-    PORT=3000 \
-    WHATSAPP_API_PORT=3000 \
+    PORT="$WAHA_PORT" \
+    WHATSAPP_API_PORT="$WAHA_PORT" \
     WHATSAPP_API_HOSTNAME=0.0.0.0 \
     WHATSAPP_DEFAULT_ENGINE="${WHATSAPP_DEFAULT_ENGINE:-GOWS}" \
     NODE_OPTIONS="--max-old-space-size=${WAHA_MAX_OLD_SPACE_MB:-1024} --network-family-autoselection-attempt-timeout=2000" \
