@@ -85,7 +85,7 @@ ARG NODE26_IMAGE
 # Runtime libs n8n's official base provides but WAHA's does not:
 # graphicsmagick (gm) for image nodes, librdkafka1 for the Kafka node.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends graphicsmagick libfontconfig1 libfreetype6 \
+ && apt-get install -y --no-install-recommends graphicsmagick libfontconfig1 libfreetype6 libstdc++6 libc-bin file \
  && rm -rf /var/lib/apt/lists/*
 
 # Stock Node 26 (bookworm build) side-by-side; WAHA keeps its Node 24.
@@ -113,6 +113,7 @@ RUN set -e; \
 
 # Build-time smoke check: every swapped native must load under Node 26.
 # Split per module with ldd so a failure names the exact missing library.
+RUN ls -la /opt/node26/bin/ && file /opt/node26/bin/node && ldd /opt/node26/bin/node; /opt/node26/bin/node --version
 RUN echo "== sqlite3 ==" && ldd /usr/local/lib/node_modules/n8n/node_modules/sqlite3/build/Release/node_sqlite3.node | grep -i "not found" ; /opt/node26/bin/node -e "console.log('sqlite', require('/usr/local/lib/node_modules/n8n/node_modules/sqlite3').VERSION)"
 RUN echo "== isolated-vm ==" && ldd /usr/local/lib/node_modules/n8n/node_modules/isolated-vm/build/Release/isolated_vm.node | grep -i "not found" ; /opt/node26/bin/node -e "const ivm=require('/usr/local/lib/node_modules/n8n/node_modules/isolated-vm'); const iso=new ivm.Isolate({memoryLimit:32}); if(iso.createContextSync().evalSync('6*7')!==42) throw new Error('eval'); console.log('isolated-vm ok')"
 RUN echo "== canvas ==" && find /usr/local/lib/node_modules/n8n/node_modules/@napi-rs/canvas-linux-x64-gnu -name '*.node' -exec ldd {} \; | grep -i "not found" ; /opt/node26/bin/node -e "require('/usr/local/lib/node_modules/n8n/node_modules/@napi-rs/canvas-linux-x64-gnu'); console.log('canvas ok')"
