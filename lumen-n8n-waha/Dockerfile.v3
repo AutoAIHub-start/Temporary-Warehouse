@@ -85,7 +85,7 @@ ARG NODE26_IMAGE
 # Runtime libs n8n's official base provides but WAHA's does not:
 # graphicsmagick (gm) for image nodes, librdkafka1 for the Kafka node.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends graphicsmagick libfontconfig1 libfreetype6 libstdc++6 libc-bin file \
+ && apt-get install -y --no-install-recommends graphicsmagick libfontconfig1 libfreetype6 libstdc++6 libatomic1 libc-bin file \
  && rm -rf /var/lib/apt/lists/*
 
 # Stock Node 26 (bookworm build) side-by-side; WAHA keeps its Node 24.
