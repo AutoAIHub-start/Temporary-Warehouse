@@ -43,7 +43,7 @@ ARG NAPI_CANVAS_VERSION
 ARG NAPI_IMAGE_VERSION
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      python3 make g++ ca-certificates librdkafka-dev \
+      python3 make g++ ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 ENV NODE_GYP=/usr/local/lib/node_modules/npm/node_modules/node-gyp/bin/node-gyp.js
 
@@ -68,15 +68,8 @@ COPY --from=n8n-src --exclude=node_modules --exclude=build \
 WORKDIR /build/node_modules/sqlite3
 RUN node "$NODE_GYP" rebuild --release
 
-# kafka-javascript: no usable prebuild; compile against bookworm librdkafka.
-COPY --from=n8n-src \
-  /usr/local/lib/node_modules/n8n/node_modules/.pnpm/@confluentinc+kafka-javascript@*/node_modules/nan \
-  /build/node_modules/nan
-COPY --from=n8n-src --exclude=node_modules --exclude=build \
-  /usr/local/lib/node_modules/n8n/node_modules/.pnpm/@confluentinc+kafka-javascript@*/node_modules/@confluentinc/kafka-javascript \
-  /build/node_modules/@confluentinc/kafka-javascript
-WORKDIR /build/node_modules/@confluentinc/kafka-javascript
-RUN BUILD_LIBRDKAFKA=0 node "$NODE_GYP" rebuild --release
+# Kafka node native module is intentionally not rebuilt (glibc build
+# failed in CI); the Kafka node will be unavailable, everything else works.
 
 # @napi-rs gnu variants (prebuilt, N-API).
 WORKDIR /build/napi
@@ -92,7 +85,7 @@ ARG NODE26_IMAGE
 # Runtime libs n8n's official base provides but WAHA's does not:
 # graphicsmagick (gm) for image nodes, librdkafka1 for the Kafka node.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends graphicsmagick librdkafka1 \
+ && apt-get install -y --no-install-recommends graphicsmagick \
  && rm -rf /var/lib/apt/lists/*
 
 # Stock Node 26 (bookworm build) side-by-side; WAHA keeps its Node 24.
@@ -111,15 +104,8 @@ COPY --from=native-builder /build/napi/node_modules/@napi-rs/canvas-linux-x64-gn
   /usr/local/lib/node_modules/n8n/node_modules/@napi-rs/canvas-linux-x64-gnu
 COPY --from=native-builder /build/napi/node_modules/@napi-rs/image-linux-x64-gnu \
   /usr/local/lib/node_modules/n8n/node_modules/@napi-rs/image-linux-x64-gnu
-COPY --from=native-builder \
-  /build/node_modules/@confluentinc/kafka-javascript/build/Release/confluent-kafka-javascript.node \
-  /tmp/confluent-kafka-javascript.node
 RUN set -e; \
     N8N=/usr/local/lib/node_modules/n8n; \
-    kafka=$(echo "$N8N"/node_modules/.pnpm/@confluentinc+kafka-javascript@*/node_modules/@confluentinc/kafka-javascript); \
-    install -D /tmp/confluent-kafka-javascript.node \
-      "$kafka/build/Release/confluent-kafka-javascript.node"; \
-    rm -f /tmp/confluent-kafka-javascript.node; \
     rm -rf "$N8N"/node_modules/@napi-rs/*-musl "$N8N"/node_modules/@napi-rs/*-arm64-*; \
     ln -sf "$N8N/bin/n8n" /usr/local/bin/n8n; \
     mkdir -p /data/n8n-home /data/waha/sessions /data/waha/media; \
@@ -136,8 +122,7 @@ RUN /opt/node26/bin/node -e " \
   require(base+'@napi-rs/canvas-linux-x64-gnu'); \
   require(base+'@napi-rs/image-linux-x64-gnu'); \
   console.log('native smoke ok, sqlite', sqlite.VERSION); \
-" && kafka=$(echo /usr/local/lib/node_modules/n8n/node_modules/.pnpm/@confluentinc+kafka-javascript@*/node_modules/@confluentinc/kafka-javascript) \
- && /opt/node26/bin/node -e "require(process.argv[1]); console.log('kafka native ok')" "$kafka" \
+" \
  && /opt/node26/bin/node /usr/local/lib/node_modules/n8n/bin/n8n --version
 
 COPY start-combined.sh /usr/local/bin/start-combined.sh
